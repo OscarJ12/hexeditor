@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <termios.h>
+#include <ctype.h>
+#include <errno.h>
+#include <poll.h>
 
 // Global pointer for scripting
 hexed_t *g_hexed_instance = NULL;
@@ -30,6 +33,117 @@ static void restore_terminal(struct termios *original) {
     tcsetattr(STDIN_FILENO, TCSANOW, original);
 }
 
+static int read_raw_char(void) {
+    unsigned char ch;
+    ssize_t n;
+    
+    while (1) {
+        n = read(STDIN_FILENO, &ch, 1);
+        if (n == 1) {
+            return ch;
+        }
+        if (n == 0) {
+            continue;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+    }
+}
+
+static int read_char_with_timeout(int timeout_ms) {
+    struct pollfd pfd = {
+        .fd = STDIN_FILENO,
+        .events = POLLIN
+    };
+    
+    int ret = poll(&pfd, 1, timeout_ms);
+    if (ret > 0 && (pfd.revents & POLLIN)) {
+        return read_raw_char();
+    }
+    return -1;
+}
+
+static int read_key(int *pending_char) {
+    if (pending_char && *pending_char != -1) {
+        int ch = *pending_char;
+        *pending_char = -1;
+        return ch;
+    }
+    return read_raw_char();
+}
+
+static bool handle_edit_mode_input(
+    int ch,
+    hexed_t *hex,
+    char *buffer,
+    size_t *len,
+    char *status,
+    size_t status_len
+) {
+    if (!hex || !buffer || !len || !status) {
+        return true;
+    }
+    
+    if (ch == '\r' || ch == '\n') {
+        if (*len == 0) {
+            return true;
+        }
+        buffer[*len] = '\0';
+        unsigned int value = 0;
+        if (sscanf(buffer, "%x", &value) == 1 && value <= 0xFF) {
+            size_t target_offset = hex->cursor_pos;
+            unsigned char old_value = hexed_read_byte(hex, target_offset);
+            if (hexed_write_byte_safe(hex, target_offset, (unsigned char)value) == 0) {
+                snprintf(status, status_len,
+                         "0x%02X -> 0x%02X at %08zx",
+                         old_value,
+                         (unsigned char)value,
+                         target_offset);
+                hexed_next_offset(hex);
+            } else {
+                snprintf(status, status_len, "Failed to write byte at %08zx", target_offset);
+            }
+        } else {
+            snprintf(status, status_len, "Invalid hex: %s", buffer);
+        }
+        *len = 0;
+        buffer[0] = '\0';
+        return true;
+    }
+    
+    if (ch == 127 || ch == '\b') {
+        if (*len > 0) {
+            (*len)--;
+            buffer[*len] = '\0';
+        }
+        status[0] = '\0';
+        return true;
+    }
+    
+    if (isxdigit(ch)) {
+        if (*len < 2) {
+            buffer[*len] = (char)toupper(ch);
+            (*len)++;
+            buffer[*len] = '\0';
+        } else {
+            snprintf(status, status_len, "Only two hex digits per byte");
+        }
+        return true;
+    }
+    
+    // Ignore spaces silently, consume everything else to keep mode sticky
+    if (ch == ' ') {
+        return true;
+    }
+    
+    snprintf(status, status_len, "Edit mode: type hex, Enter to apply, ESC to exit");
+    return true;
+}
+
 // Simple interactive mode
 static void interactive_mode(hexed_t *hex) {
     struct termios original_term;
@@ -38,14 +152,99 @@ static void interactive_mode(hexed_t *hex) {
     
     printf("Interactive mode - Press 'q' to quit, 'h' for help\n");
     
+    bool edit_mode = false;
+    char edit_buffer[3] = {0};
+    size_t edit_len = 0;
+    char edit_status[128] = "";
+    int pending_char = -1;
+    
     while (1) {
         // Clear screen and redisplay
         printf("\033[2J\033[H");
         hexed_display(hex);
+        if (edit_mode) {
+            printf("\n[Edit mode] Buffer: ");
+            if (edit_len == 0) {
+                printf("__");
+            } else if (edit_len == 1) {
+                printf("%s_", edit_buffer);
+            } else {
+                printf("%s", edit_buffer);
+            }
+            printf("\nType hex (00-FF). Enter writes byte. ESC exits.\n");
+        }
+        if (edit_status[0]) {
+            printf("%s\n", edit_status);
+        }
         fflush(stdout);
         
         // Get user input
-        int ch = getchar();
+        int ch = read_key(&pending_char);
+        if (ch < 0) {
+            continue;
+        }
+        
+        if (ch == 27) { // ESC-based sequences
+            int next = read_char_with_timeout(25);
+            if (next == '[') {
+                int seq = read_raw_char();
+                switch (seq) {
+                    case 'A': // Up arrow
+                        hexed_prev_offset(hex);
+                        break;
+                    case 'B': // Down arrow
+                        hexed_next_offset(hex);
+                        break;
+                    case 'C': // Right arrow
+                        hexed_next_offset(hex);
+                        break;
+                    case 'D': // Left arrow
+                        hexed_prev_offset(hex);
+                        break;
+                    case '5': { // Page Up
+                        int tilde = read_raw_char();
+                        if (tilde == '~') {
+                            hexed_page_up(hex);
+                        } else if (tilde != -1) {
+                            pending_char = tilde;
+                        }
+                        break;
+                    }
+                    case '6': { // Page Down
+                        int tilde = read_raw_char();
+                        if (tilde == '~') {
+                            hexed_page_down(hex);
+                        } else if (tilde != -1) {
+                            pending_char = tilde;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                if (edit_mode) {
+                    edit_mode = false;
+                    edit_len = 0;
+                    edit_buffer[0] = '\0';
+                    snprintf(edit_status, sizeof(edit_status), "Exited edit mode");
+                }
+                if (next >= 0) {
+                    pending_char = next;
+                }
+            }
+            continue;
+        }
+        
+        if (edit_mode) {
+            handle_edit_mode_input(
+                ch,
+                hex,
+                edit_buffer,
+                &edit_len,
+                edit_status,
+                sizeof(edit_status)
+            );
+            continue;
+        }
         
         switch (ch) {
             case 'q':
@@ -78,14 +277,14 @@ static void interactive_mode(hexed_t *hex) {
                 printf("  t: Detect file type\n");
                 printf("  q: Quit\n");
                 printf("  Press any key to continue...\n");
-                getchar();
+                read_key(&pending_char);
                 break;
                 
             case 'a':
             case 'A':
                 hexed_analyze(hex);
                 printf("Press any key to continue...\n");
-                getchar();
+                read_key(&pending_char);
                 break;
                 
             case 't':
@@ -93,7 +292,7 @@ static void interactive_mode(hexed_t *hex) {
                 // File type detection
                 printf("File type: %s\n", hexed_detect_file_format(hex));
                 printf("Press any key to continue...\n");
-                getchar();
+                read_key(&pending_char);
                 break;
                 
             case 'i':
@@ -101,7 +300,7 @@ static void interactive_mode(hexed_t *hex) {
                 // Data inspector
                 hexed_display_inspector(hex);
                 printf("Press any key to continue...\n");
-                getchar();
+                read_key(&pending_char);
                 break;
                 
             case 'b':
@@ -122,7 +321,7 @@ static void interactive_mode(hexed_t *hex) {
                 // List bookmarks
                 hexed_list_bookmarks(hex);
                 printf("Press any key to continue...\n");
-                getchar();
+                read_key(&pending_char);
                 break;
                 
             case 'r':
@@ -141,26 +340,15 @@ static void interactive_mode(hexed_t *hex) {
                 
             case 'e':
             case 'E':
-                // Edit mode - allow typing hex values
-                printf("Edit mode - Type hex values (e.g., 41 for 'A'). Press Enter when done.\n");
-                restore_terminal(&original_term);
-                char hex_input[8];
-                if (fgets(hex_input, sizeof(hex_input), stdin)) {
-                    hex_input[strcspn(hex_input, "\n")] = 0;
-                    unsigned int value;
-                    if (sscanf(hex_input, "%x", &value) == 1 && value <= 0xFF) {
-                        unsigned char old_value = hexed_read_byte(hex, hex->cursor_pos);
-                        if (hexed_write_byte_safe(hex, hex->cursor_pos, (unsigned char)value) == 0) {
-                            printf("Changed byte at %08zx from 0x%02X to 0x%02X\n", 
-                                   hex->cursor_pos, old_value, (unsigned char)value);
-                        } else {
-                            printf("Failed to write byte\n");
-                        }
-                    } else {
-                        printf("Invalid hex value\n");
-                    }
+                if (hex->readonly) {
+                    snprintf(edit_status, sizeof(edit_status), "Read-only mode: editing disabled");
+                    break;
                 }
-                set_terminal_raw();
+                edit_mode = true;
+                edit_len = 0;
+                edit_buffer[0] = '\0';
+                snprintf(edit_status, sizeof(edit_status),
+                         "Edit mode active. Type hex digits, Enter writes byte, ESC exits.");
                 break;
                 
             case 'z':
@@ -173,39 +361,6 @@ static void interactive_mode(hexed_t *hex) {
             case 'Y':
                 // Redo
                 hexed_redo(hex);
-                break;
-                
-            case 27: // ESC sequence
-                ch = getchar();
-                if (ch == '[') {
-                    ch = getchar();
-                    switch (ch) {
-                        case 'A': // Up arrow
-                            hexed_prev_offset(hex);
-                            break;
-                        case 'B': // Down arrow
-                            hexed_next_offset(hex);
-                            break;
-                        case 'C': // Right arrow
-                            hexed_next_offset(hex);
-                            break;
-                        case 'D': // Left arrow
-                            hexed_prev_offset(hex);
-                            break;
-                        case '5': // Page Up
-                            ch = getchar();
-                            if (ch == '~') {
-                                hexed_page_up(hex);
-                            }
-                            break;
-                        case '6': // Page Down
-                            ch = getchar();
-                            if (ch == '~') {
-                                hexed_page_down(hex);
-                            }
-                            break;
-                    }
-                }
                 break;
                 
             case '/':
